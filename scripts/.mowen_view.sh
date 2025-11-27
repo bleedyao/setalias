@@ -194,12 +194,14 @@ tell application "Safari"
                                     if (style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0) {
                                         btn.click();
                                         console.log('✅ 小墨按钮已点击！');
-                                        // 标记按钮已点击，后续会关闭标签页
+                                        // 标记按钮已点击，设置完成标记
                                         window.__mmview_clicked = true;
+                                        window.__mmview_done = true;
                                     } else {
                                         console.log('⚠️ 按钮不可见，尝试强制点击');
                                         btn.click();
                                         window.__mmview_clicked = true;
+                                        window.__mmview_done = true;
                                     }
                                 } catch (e) {
                                     console.log('点击失败，尝试其他方式:', e);
@@ -207,11 +209,13 @@ tell application "Safari"
                                     try {
                                         if (btn.onclick) btn.onclick();
                                         window.__mmview_clicked = true;
+                                        window.__mmview_done = true;
                                     } catch (e2) {}
                                     try {
                                         const evt = new MouseEvent('click', {bubbles: true, cancelable: true, view: window});
                                         btn.dispatchEvent(evt);
                                         window.__mmview_clicked = true;
+                                        window.__mmview_done = true;
                                     } catch (e3) {}
                                 }
                                 return;
@@ -223,8 +227,9 @@ tell application "Safari"
                                 console.log('✅ 找到包含 call-mo-bot 的元素:', allWithClass.length);
                                 allWithClass[0].click();
                                 console.log('✅ 小墨按钮已点击！');
-                                // 标记按钮已点击
+                                // 标记按钮已点击，设置完成标记
                                 window.__mmview_clicked = true;
+                                window.__mmview_done = true;
                                 return;
                             }
                             
@@ -252,10 +257,61 @@ tell application "Safari"
 end tell
 APPLESCRIPT
     
-    # 等待按钮点击完成后关闭标签页（优化后检测更快，减少等待时间）
-    sleep 20  # 等待页面加载和按钮点击完成
+    # 等待按钮点击完成后关闭标签页（轮询检查是否已完成）
+    echo -e "${YELLOW}等待按钮点击完成...${NC}"
     
-    echo -e "${GREEN}✅ 已完成！正在关闭标签页...${NC}"
+    max_wait=60  # 最多等待 60 秒
+    waited=0
+    done=false
+    
+    # 轮询检查按钮是否已点击
+    while [ $waited -lt $max_wait ] && [ "$done" = false ]; do
+        sleep 2
+        waited=$((waited + 2))
+        
+        # 检查 JavaScript 是否设置了完成标记
+        result=$(osascript <<APPLESCRIPT 2>/dev/null
+tell application "Safari"
+    if it is running then
+        try
+            set targetURL to "$note_url"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    try
+                        set tabURL to URL of t
+                        if tabURL = targetURL or tabURL contains "/detail/" then
+                            tell t
+                                set jsResult to do JavaScript "typeof window.__mmview_done !== 'undefined' ? window.__mmview_done : false"
+                            end tell
+                            if jsResult is true then
+                                return "done"
+                            end if
+                            exit repeat
+                        end if
+                    end try
+                end repeat
+            end repeat
+            return "waiting"
+        on error
+            return "waiting"
+        end try
+    end if
+end tell
+APPLESCRIPT
+        )
+        
+        if echo "$result" | grep -q "done"; then
+            done=true
+            echo -e "${GREEN}✅ 按钮已点击！等待 3 秒后关闭标签页...${NC}"
+            sleep 3  # 等待一下确保点击操作完成
+            break
+        fi
+    done
+    
+    # 如果超时，也关闭标签页
+    if [ "$done" = false ]; then
+        echo -e "${YELLOW}⚠️  等待超时（${max_wait}秒），关闭标签页${NC}"
+    fi
     
     # 关闭打开的标签页
     osascript <<APPLESCRIPT 2>/dev/null || true
@@ -265,12 +321,14 @@ tell application "Safari"
             set targetURL to "$note_url"
             repeat with w in windows
                 repeat with t in tabs of w
+                    try
                     set tabURL to URL of t
                     if tabURL = targetURL or tabURL contains "/detail/" then
                         close t
                         log "标签页已关闭: " & tabURL
                         exit repeat
                     end if
+                    end try
                 end repeat
             end repeat
         on error errMsg
