@@ -116,13 +116,14 @@ inject_source_line() {
 }
 
 link_scripts_into_home() {
-  safe_link_or_copy "$SCRIPTS_DIR/.fetch.sh" "$HOME/.fetch.sh"
-  safe_link_or_copy "$SCRIPTS_DIR/.new.sh" "$HOME/.new.sh"
-  safe_link_or_copy "$SCRIPTS_DIR/.open.sh" "$HOME/.open.sh"
-  safe_link_or_copy "$SCRIPTS_DIR/.post.sh" "$HOME/.post.sh"
-  safe_link_or_copy "$SCRIPTS_DIR/.pull.sh" "$HOME/.pull.sh"
-  safe_link_or_copy "$SCRIPTS_DIR/.push.sh" "$HOME/.push.sh"
-  safe_link_or_copy "$SCRIPTS_DIR/.loginwifi.sh" "$HOME/.loginwifi.sh"
+  # Automatically copy all .sh scripts from scripts directory to HOME
+  # This makes it easy to add new scripts without modifying setup.sh
+  if [ -d "$SCRIPTS_DIR" ]; then
+    while IFS= read -r -d '' script; do
+      script_name=$(basename "$script")
+      safe_link_or_copy "$script" "$HOME/$script_name"
+    done < <(find "$SCRIPTS_DIR" -maxdepth 1 -name "*.sh" -type f -print0)
+  fi
 }
 
 maybe_reload_profile() {
@@ -154,7 +155,10 @@ main() {
   printf "[setalias] Aliases rc file: %s\n" "$ALIASES_FILE"
   printf "[setalias] Shell profile updated: %s\n" "$profile"
   printf "[setalias] Scripts linked under: %s\n\n" "$HOME"
-  printf "Usage:\n  new \"标题\"\n  post\n  fetch\n  push \"commit message\"\n  pull\n  open /path/to/file.md\n  loginwifi [card] [password]\n\n"
+  printf "Usage:\n  new \"标题\"\n  post\n  fetch\n  push \"commit message\"\n  pull\n  open /path/to/file.md\n  loginwifi [card] [password]\n  mmnew\n\n"
+  printf "⚠️  如果命令无法使用，请运行以下命令重新加载配置：\n"
+  printf "   source %s\n" "$profile"
+  printf "   或者重新打开终端窗口\n\n"
 }
 
 main "$@"
