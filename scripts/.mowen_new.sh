@@ -563,7 +563,8 @@ send_api_request() {
     local content="$1"
     local image_id="${2:-}"
     
-    echo -e "\n${BLUE}正在发送请求...${NC}\n"
+    # 输出到 stderr，避免混入返回值
+    >&2 echo -e "\n${BLUE}正在发送请求...${NC}\n"
     
     # 创建临时文件存储输入文本和 JSON（避免长文本导致的问题）
     local temp_input_file=$(mktemp)
@@ -583,14 +584,14 @@ send_api_request() {
     
     # 构建 JSON 请求体（按照 API 文档格式）
     if ! build_json_payload "$temp_input_file" "$temp_json_file" "$image_id" "$DEBUG_MODE"; then
-        echo -e "${RED}错误: 无法构建 JSON 请求体，请确保已安装 Python 3${NC}\n"
+        >&2 echo -e "${RED}错误: 无法构建 JSON 请求体，请确保已安装 Python 3${NC}\n"
         rm -f "$temp_input_file" "$temp_json_file"
         return 1
     fi
     
     # 检查 JSON 文件是否生成
     if [ ! -s "$temp_json_file" ]; then
-        echo -e "${RED}错误: JSON 请求体为空${NC}\n"
+        >&2 echo -e "${RED}错误: JSON 请求体为空${NC}\n"
         rm -f "$temp_input_file" "$temp_json_file"
         return 1
     fi
@@ -614,10 +615,11 @@ send_api_request() {
     
     # 检查 curl 是否成功
     if [ $? -ne 0 ]; then
-        echo -e "${RED}错误: 无法连接到 API${NC}\n"
+        >&2 echo -e "${RED}错误: 无法连接到 API${NC}\n"
         return 1
     fi
     
+    # 只输出纯 JSON 响应到 stdout
     echo "$response"
     return 0
 }
@@ -704,17 +706,23 @@ except:
         if [[ "$ENABLE_MMVIEW" == "1" ]]; then
             # 调用 mmview 脚本打开链接并触发小墨 AI 总结
             echo -e "${BLUE}正在打开链接并触发小墨 AI 总结...${NC}"
+            echo -e "${YELLOW}[DEBUG] ENABLE_MMVIEW = '$ENABLE_MMVIEW'${NC}"
+            echo -e "${YELLOW}[DEBUG] 检查脚本: $HOME/.mowen_view.sh${NC}"
             
             # 调用 mmview 脚本（在后台运行，不阻塞）
             if [ -f "$HOME/.mowen_view.sh" ]; then
+                echo -e "${YELLOW}[DEBUG] 脚本存在，正在启动...${NC}"
                 "$HOME/.mowen_view.sh" "$note_id" &
-                echo -e "${GREEN}✅ 已启动 mmview 脚本，正在后台处理...${NC}"
+                local mmview_pid=$!
+                echo -e "${GREEN}✅ 已启动 mmview 脚本，PID: $mmview_pid${NC}"
+                echo -e "${BLUE}   后台进程正在打开 Safari 并执行自动化操作...${NC}"
             else
-                echo -e "${YELLOW}警告: 未找到 mmview 脚本，请运行 ./setup.sh 安装${NC}"
+                echo -e "${RED}✗ 未找到 mmview 脚本: $HOME/.mowen_view.sh${NC}"
+                echo -e "${YELLOW}警告: 请运行 ./setup.sh 重新安装${NC}"
                 echo -e "${BLUE}手动打开链接: $note_url${NC}"
             fi
         else
-            echo -e "${YELLOW}提示: mmview 已禁用，不会自动打开链接${NC}"
+            echo -e "${YELLOW}提示: mmview 已禁用（ENABLE_MMVIEW='$ENABLE_MMVIEW'）${NC}"
             echo -e "${BLUE}手动打开链接: $note_url${NC}"
         fi
         
