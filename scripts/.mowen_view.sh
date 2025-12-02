@@ -143,6 +143,12 @@ tell application "Safari"
                             if (attempt >= maxAttempts) {
                                 console.log('❌ 等待 favor 图标超时（' + maxAttempts + ' 次尝试），但仍尝试查找小墨按钮');
                                 clickMoBotButton();
+                                // 如果超时，设置完成标记避免无限等待
+                                setTimeout(() => {
+                                    if (typeof window.__mmview_done === 'undefined') {
+                                        window.__mmview_done = true;
+                                    }
+                                }, 5000);
                                 return;
                             }
                             
@@ -162,7 +168,57 @@ tell application "Safari"
                             setTimeout(() => waitForFavorIcon(maxAttempts, attempt + 1), 500);
                         }
                         
-                        // 第二步：查找并点击小墨按钮
+                        // 第二步：点击收藏和点赞按钮
+                        function clickFavorAndCollect() {
+                            console.log('=== 开始查找收藏和点赞按钮 ===');
+                            
+                            // 等待一下，确保页面元素已加载
+                            setTimeout(() => {
+                                try {
+                                    const buttons = document.querySelectorAll('.lottie-favor-and-collect');
+                                    console.log('找到的按钮数量:', buttons.length);
+                                    
+                                    if (buttons.length >= 2) {
+                                        // 第一个是收藏按钮
+                                        const collectBtn = buttons[0];
+                                        // 第二个是点赞按钮
+                                        const favorBtn = buttons[1];
+                                        
+                                        console.log('收藏按钮:', collectBtn);
+                                        console.log('点赞按钮:', favorBtn);
+                                        
+                                        // 点击收藏按钮
+                                        try {
+                                            collectBtn.click();
+                                            console.log('✅ 收藏按钮已点击！');
+                                        } catch (e) {
+                                            console.log('❌ 点击收藏按钮失败:', e);
+                                        }
+                                        
+                                        // 等待一下再点击点赞按钮
+                                        setTimeout(() => {
+                                            try {
+                                                favorBtn.click();
+                                                console.log('✅ 点赞按钮已点击！');
+                                                // 设置完成标记
+                                                window.__mmview_done = true;
+                                            } catch (e) {
+                                                console.log('❌ 点击点赞按钮失败:', e);
+                                                window.__mmview_done = true;
+                                            }
+                                        }, 200);
+                                    } else {
+                                        console.log('⚠️  找到的按钮数量不足（需要2个，实际找到' + buttons.length + '个）');
+                                        window.__mmview_done = true;
+                                    }
+                                } catch (e) {
+                                    console.log('❌ 查找收藏和点赞按钮时出错:', e);
+                                    window.__mmview_done = true;
+                                }
+                            }, 500);
+                        }
+                        
+                        // 第三步：查找并点击小墨按钮
                         function clickMoBotButton() {
                             console.log('=== 开始查找小墨 AI 按钮 ===');
                             
@@ -194,14 +250,16 @@ tell application "Safari"
                                     if (style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0) {
                                         btn.click();
                                         console.log('✅ 小墨按钮已点击！');
-                                        // 标记按钮已点击，设置完成标记
+                                        // 标记按钮已点击
                                         window.__mmview_clicked = true;
-                                        window.__mmview_done = true;
+                                        // 点击收藏和点赞按钮
+                                        clickFavorAndCollect();
                                     } else {
                                         console.log('⚠️ 按钮不可见，尝试强制点击');
                                         btn.click();
                                         window.__mmview_clicked = true;
-                                        window.__mmview_done = true;
+                                        // 点击收藏和点赞按钮
+                                        clickFavorAndCollect();
                                     }
                                 } catch (e) {
                                     console.log('点击失败，尝试其他方式:', e);
@@ -209,13 +267,13 @@ tell application "Safari"
                                     try {
                                         if (btn.onclick) btn.onclick();
                                         window.__mmview_clicked = true;
-                                        window.__mmview_done = true;
+                                        clickFavorAndCollect();
                                     } catch (e2) {}
                                     try {
                                         const evt = new MouseEvent('click', {bubbles: true, cancelable: true, view: window});
                                         btn.dispatchEvent(evt);
                                         window.__mmview_clicked = true;
-                                        window.__mmview_done = true;
+                                        clickFavorAndCollect();
                                     } catch (e3) {}
                                 }
                                 return;
@@ -227,13 +285,16 @@ tell application "Safari"
                                 console.log('✅ 找到包含 call-mo-bot 的元素:', allWithClass.length);
                                 allWithClass[0].click();
                                 console.log('✅ 小墨按钮已点击！');
-                                // 标记按钮已点击，设置完成标记
+                                // 标记按钮已点击
                                 window.__mmview_clicked = true;
-                                window.__mmview_done = true;
+                                // 点击收藏和点赞按钮
+                                clickFavorAndCollect();
                                 return;
                             }
                             
                             console.log('❌ 未找到小墨 AI 按钮');
+                            // 未找到按钮时也设置完成标记
+                            window.__mmview_done = true;
                             // 列出所有可能的按钮供调试
                             const allButtons = Array.from(document.querySelectorAll('button, a, [role=\"button\"], .button'));
                             console.log('页面上的按钮元素:', allButtons.slice(0, 10).map(b => ({
@@ -243,7 +304,7 @@ tell application "Safari"
                             })));
                         }
                         
-                        // 开始等待 favor 图标（每 500ms 检查一次，最多等待 30 秒 = 60 次尝试）
+                        // 第一步：开始等待 favor 图标（每 500ms 检查一次，最多等待 30 秒 = 60 次尝试）
                         waitForFavorIcon(60);
                     })();"
                 end tell

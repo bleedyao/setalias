@@ -1,7 +1,14 @@
 #!/bin/bash
 
 # MOWEN API 交互式 Shell
-# 使用方法: ./mowen_new.sh
+# 使用方法: ./mowen_new.sh [enable_mmview] [enable_image_upload] [debug]
+#   enable_mmview: 1 = 调用 mmview（默认），0 = 不调用 mmview
+#   enable_image_upload: 1 = 上传剪贴板图片，0 = 不上传（默认）
+#   debug: true = 调试模式（打印详细信息，不自动发布），false = 正常模式（默认）
+
+# ============================================
+# 全局变量和配置
+# ============================================
 
 # 颜色定义
 GREEN='\033[0;32m'
@@ -10,31 +17,371 @@ RED='\033[0;31m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
-# 检查是否设置了 API Key
-if [ -z "$MOWEN_API_KEY" ]; then
-    echo -e "${RED}错误: 未设置 MOWEN_API_KEY 环境变量${NC}"
-    echo "请先设置: export MOWEN_API_KEY='your_api_key'"
-    exit 1
-fi
-
 # API 配置
 API_BASE_URL="https://open.mowen.cn"
 API_ENDPOINT="${API_BASE_URL}/api/open/api/v1/note/create"
 
-echo -e "${BLUE}================================${NC}"
-echo -e "${BLUE}   MOWEN API 交互式 Shell${NC}"
-echo -e "${BLUE}================================${NC}"
-echo -e "${YELLOW}输入你的消息,可以多行输入${NC}"
-echo -e "${YELLOW}输入 'ok' 后按回车提交${NC}"
-echo -e "${YELLOW}输入 'quit' 或 'exit' 退出${NC}"
-echo -e "${BLUE}================================${NC}\n"
+# mmview 开关（默认启用）
+ENABLE_MMVIEW="${1:-1}"
+
+# 图片上传开关（默认禁用）
+ENABLE_IMAGE_UPLOAD="${2:-0}"
+
+# 调试模式开关（默认禁用）
+DEBUG_MODE="${3:-false}"
+
+# 上传图片相关的 API
+UPLOAD_AUTH_ENDPOINT="${API_BASE_URL}/api/open/api/v1/upload/prepare"
+IMAGE_ID=""  # 全局变量，存储上传后的图片ID
+
+# ============================================
+# 工具函数
+# ============================================
+
+# 检查剪贴板是否有图片，如果有则保存为临时文件
+# 返回：0 = 有图片并保存成功，1 = 没有图片或保存失败
+check_and_save_clipboard_image() {
+    local temp_image="/tmp/mowen_clipboard_$(date +%s).png"
+    
+    # 尝试使用 pngpaste（macOS 推荐工具）
+    if command -v pngpaste >/dev/null 2>&1; then
+        if pngpaste "$temp_image" 2>/dev/null; then
+            echo "$temp_image"
+            return 0
+        fi
+    fi
+    
+    # 尝试使用 osascript（macOS 系统自带）
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        if osascript -e 'try' -e 'set theImage to the clipboard as «class PNGf»' -e 'return true' -e 'on error' -e 'return false' -e 'end try' 2>/dev/null | grep -q "true"; then
+            # 使用 osascript 保存图片
+            osascript <<EOF 2>/dev/null
+                set theImage to the clipboard as «class PNGf»
+                set theFile to open for access POSIX file "$temp_image" with write permission
+                write theImage to theFile
+                close access theFile
+EOF
+            if [ -f "$temp_image" ]; then
+                echo "$temp_image"
+                return 0
+            fi
+        fi
+    fi
+    
+    # Linux 系统尝试使用 xclip
+    if command -v xclip >/dev/null 2>&1; then
+        if xclip -selection clipboard -t image/png -o > "$temp_image" 2>/dev/null; then
+            if [ -s "$temp_image" ]; then
+                echo "$temp_image"
+                return 0
+            fi
+        fi
+        rm -f "$temp_image"
+    fi
+    
+    return 1
+}
+
+# 获取文件上传凭证（接口一）
+# 返回：通过全局变量返回上传信息
+get_upload_credentials() {
+    local file_path="$1"
+    local file_name=$(basename "$file_path")
+    local file_size=$(stat -f%z "$file_path" 2>/dev/null || stat -c%s "$file_path" 2>/dev/null)
+    
+    # 构建请求体（根据 API 文档：fileType: 1=图片, 2=音频, 3=PDF）
+    local request_body=$(python3 -c "
+import json
+data = {
+    'fileType': 1
+}
+print(json.dumps(data))
+")
+    
+    # 调用 API 获取上传凭证
+    local response=$(curl -s -X POST "$UPLOAD_AUTH_ENDPOINT" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer $MOWEN_API_KEY" \
+        -d "$request_body")
+    
+    # Debug 模式：打印请求体和响应（输出到 stderr）
+    if [[ "$DEBUG_MODE" == "true" ]]; then
+        >&2 echo -e "${YELLOW}[DEBUG] 上传凭证请求体:${NC}"
+        >&2 echo "$request_body" | python3 -m json.tool 2>/dev/null || >&2 echo "$request_body"
+        >&2 echo -e "${YELLOW}[DEBUG] 上传凭证响应:${NC}"
+        >&2 echo "$response" | python3 -m json.tool 2>/dev/null || >&2 echo "$response"
+    fi
+    
+    # 检查是否成功
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo -e "${RED}错误: 需要 Python 3 来解析响应${NC}"
+        return 1
+    fi
+    
+    # 解析响应（解析 form 表单字段）- 使用测试脚本验证的方法
+    local form_data=$(echo "$response" | python3 -c "
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    form = data.get('form', {})
+    # 输出为 key=value 格式，每行一个（与测试脚本相同）
+    for key, value in form.items():
+        print(f'{key}={value}')
+except Exception as e:
+    sys.stderr.write(f'Error: {e}\n')
+    pass
+" 2>/dev/null)
+    
+    if [ -z "$form_data" ]; then
+        echo -e "${RED}获取上传凭证失败${NC}"
+        echo "$response" | python3 -m json.tool 2>/dev/null || echo "$response"
+        return 1
+    fi
+    
+    # Debug 模式：打印表单数据（输出到 stderr）
+    if [[ "$DEBUG_MODE" == "true" ]]; then
+        >&2 echo -e "${YELLOW}[DEBUG] 表单数据已获取（key=value格式）${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] 表单字段数量: $(echo "$form_data" | wc -l)${NC}"
+    fi
+    
+    # 通过 echo 返回整个表单数据
+    echo "$form_data"
+    return 0
+}
+
+# 上传图片到 OSS（接口二）
+# 参数：$1 = 图片文件路径，$2 = 表单数据
+upload_image_to_oss() {
+    local file_path="$1"
+    local form_data="$2"
+    
+    # 解析表单字段（使用测试脚本验证的方法：key=value 格式）
+    local endpoint=$(echo "$form_data" | grep '^endpoint=' | cut -d'=' -f2-)
+    local key=$(echo "$form_data" | grep '^key=' | cut -d'=' -f2-)
+    local policy=$(echo "$form_data" | grep '^policy=' | cut -d'=' -f2-)
+    local callback=$(echo "$form_data" | grep '^callback=' | cut -d'=' -f2-)
+    local success_action_status=$(echo "$form_data" | grep '^success_action_status=' | cut -d'=' -f2-)
+    local x_oss_signature_version=$(echo "$form_data" | grep '^x-oss-signature-version=' | cut -d'=' -f2-)
+    local x_oss_credential=$(echo "$form_data" | grep '^x-oss-credential=' | cut -d'=' -f2-)
+    local x_oss_date=$(echo "$form_data" | grep '^x-oss-date=' | cut -d'=' -f2-)
+    local x_oss_signature=$(echo "$form_data" | grep '^x-oss-signature=' | cut -d'=' -f2-)
+    local x_oss_meta_mo_uid=$(echo "$form_data" | grep '^x-oss-meta-mo-uid=' | cut -d'=' -f2-)
+    local x_file_name=$(echo "$form_data" | grep '^x:file_name=' | cut -d'=' -f2-)
+    local x_file_id=$(echo "$form_data" | grep '^x:file_id=' | cut -d'=' -f2-)
+    local x_file_uid=$(echo "$form_data" | grep '^x:file_uid=' | cut -d'=' -f2-)
+    
+    # Debug 模式：打印上传信息和解析的字段（输出到 stderr，避免混入返回值）
+    if [[ "$DEBUG_MODE" == "true" ]]; then
+        >&2 echo -e "${YELLOW}[DEBUG] ========== OSS 上传参数 ==========${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] Endpoint: $endpoint${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] Key: $key${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] File ID (x:file_id): $x_file_id${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] File UID (x:file_uid): $x_file_uid${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] File Name (x:file_name): $x_file_name${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] Success Action Status: $success_action_status${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] 图片文件路径: $file_path${NC}"
+        >&2 echo -e "${YELLOW}[DEBUG] ======================================${NC}"
+    fi
+    
+    # 使用 multipart/form-data POST 请求
+    local http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$endpoint" \
+        -F "key=$key" \
+        -F "policy=$policy" \
+        -F "callback=$callback" \
+        -F "success_action_status=$success_action_status" \
+        -F "x-oss-signature-version=$x_oss_signature_version" \
+        -F "x-oss-credential=$x_oss_credential" \
+        -F "x-oss-date=$x_oss_date" \
+        -F "x-oss-signature=$x_oss_signature" \
+        -F "x-oss-meta-mo-uid=$x_oss_meta_mo_uid" \
+        -F "x:file_name=$x_file_name" \
+        -F "x:file_id=$x_file_id" \
+        -F "x:file_uid=$x_file_uid" \
+        -F "file=@$file_path;type=image/png")
+    
+    # Debug 模式：打印HTTP状态码（输出到 stderr）
+    if [[ "$DEBUG_MODE" == "true" ]]; then
+        >&2 echo -e "${YELLOW}[DEBUG] 上传 HTTP 状态码: $http_code${NC}"
+    fi
+    
+    if [[ "$http_code" == "200" ]]; then
+        # 返回 file_id
+        echo "$x_file_id"
+        return 0
+    else
+        echo -e "${RED}图片上传失败，HTTP 状态码: $http_code${NC}"
+        return 1
+    fi
+}
+
+# 处理剪贴板图片上传流程
+# 返回：0 = 成功，1 = 失败或没有图片
+process_clipboard_image() {
+    echo -e "${BLUE}检查剪贴板中是否有图片...${NC}"
+    
+    local temp_image
+    temp_image=$(check_and_save_clipboard_image)
+    
+    if [ $? -ne 0 ] || [ -z "$temp_image" ]; then
+        echo -e "${YELLOW}剪贴板中没有图片${NC}"
+        return 1
+    fi
+    
+    echo -e "${GREEN}✓ 检测到剪贴板图片，已保存到: $temp_image${NC}"
+    echo -e "${BLUE}正在获取上传凭证...${NC}"
+    
+    # 获取上传凭证（表单数据）
+    local form_data
+    form_data=$(get_upload_credentials "$temp_image")
+    
+    if [ $? -ne 0 ] || [ -z "$form_data" ]; then
+        rm -f "$temp_image"
+        return 1
+    fi
+    
+    echo -e "${GREEN}✓ 获取上传凭证成功${NC}"
+    echo -e "${BLUE}正在上传图片...${NC}"
+    
+    # 上传图片
+    local uploaded_file_id
+    uploaded_file_id=$(upload_image_to_oss "$temp_image" "$form_data")
+    
+    if [ $? -eq 0 ] && [ -n "$uploaded_file_id" ]; then
+        echo -e "${GREEN}✓ 图片上传成功! 图片 ID: $uploaded_file_id${NC}"
+        IMAGE_ID="$uploaded_file_id"
+        
+        # Debug 模式：打印图片 ID（输出到 stderr）
+        if [[ "$DEBUG_MODE" == "true" ]]; then
+            >&2 echo -e "${YELLOW}[DEBUG] 设置全局变量 IMAGE_ID = $IMAGE_ID${NC}"
+        fi
+        
+        rm -f "$temp_image"
+        return 0
+    else
+        rm -f "$temp_image"
+        return 1
+    fi
+}
+
+# 检查是否设置了 API Key
+check_api_key() {
+    if [ -z "$MOWEN_API_KEY" ]; then
+        echo -e "${RED}错误: 未设置 MOWEN_API_KEY 环境变量${NC}"
+        echo "请先设置: export MOWEN_API_KEY='your_api_key'"
+        exit 1
+    fi
+}
+
+# 打印欢迎信息
+print_welcome() {
+    local mmview_status="已启用"
+    if [[ "$ENABLE_MMVIEW" == "0" ]]; then
+        mmview_status="已禁用"
+    fi
+    
+    local image_upload_status="已禁用"
+    if [[ "$ENABLE_IMAGE_UPLOAD" == "1" ]]; then
+        image_upload_status="已启用"
+    fi
+    
+    local debug_status="已禁用"
+    if [[ "$DEBUG_MODE" == "true" ]]; then
+        debug_status="已启用（笔记会提交但不自动发布，仅作者可见）"
+    fi
+    
+    echo -e "${BLUE}================================${NC}"
+    echo -e "${BLUE}   MOWEN API 交互式 Shell${NC}"
+    echo -e "${BLUE}================================${NC}"
+    echo -e "${YELLOW}输入你的消息,可以多行输入${NC}"
+    echo -e "${YELLOW}输入 'ok' 后按回车提交${NC}"
+    echo -e "${YELLOW}输入 'quit' 或 'exit' 退出${NC}"
+    echo -e "${BLUE}--------------------------------${NC}"
+    echo -e "${BLUE}mmview 自动打开: ${mmview_status}${NC}"
+    echo -e "${BLUE}剪贴板图片上传: ${image_upload_status}${NC}"
+    echo -e "${BLUE}调试模式: ${debug_status}${NC}"
+    echo -e "${BLUE}================================${NC}\n"
+}
+
+# 读取用户多行输入
+# 返回：用户输入的内容（通过 echo 返回）
+read_user_input() {
+    # 将提示符输出到 stderr，避免混入用户输入
+    >&2 echo -e "${GREEN}你 >${NC} "
+    
+    local user_input=""
+    local should_submit=false
+    
+    while IFS= read -e -r line; do
+        # 检查退出命令
+        if [[ "$line" == "quit" ]] || [[ "$line" == "exit" ]]; then
+            echo -e "\n${BLUE}再见!${NC}"
+            exit 0
+        fi
+        
+        # 检查是否输入 ok 提交
+        if [[ "$line" == "ok" ]]; then
+            should_submit=true
+            break
+        fi
+        
+        # 累积输入
+        if [ -z "$user_input" ]; then
+            user_input="$line"
+        else
+            user_input="$user_input"$'\n'"$line"
+        fi
+    done
+    
+    # 如果输入为空且没有标记提交,返回空
+    if [ -z "$user_input" ] && [ "$should_submit" = false ]; then
+        echo ""
+        return 1
+    fi
+    
+    # 如果标记了提交但内容为空，也返回空
+    if [ -z "$user_input" ] && [ "$should_submit" = true ]; then
+        echo ""
+        return 1
+    fi
+    
+    echo "$user_input"
+    return 0
+}
+
+# 在内容底部添加日期和广告
+# 参数：$1 = 用户输入内容
+# 返回：添加了日期和广告的完整内容
+append_date_and_ad() {
+    local content="$1"
+    
+    # 获取当前日期（中文格式）
+    local current_date=$(date '+%Y年%-m月%-d日')
+    local week_day=$(date '+%u')
+    local week_name=""
+    
+    case $week_day in
+        1) week_name="周一" ;;
+        2) week_name="周二" ;;
+        3) week_name="周三" ;;
+        4) week_name="周四" ;;
+        5) week_name="周五" ;;
+        6) week_name="周六" ;;
+        7) week_name="周日" ;;
+    esac
+    
+    # 在内容底部添加日期和广告
+    echo "$content"$'\n'$'\n'"---"$'\n'$'\n'"📅 ${current_date}${week_name}"$'\n'"💡 欢迎使用LINK_START我的邀请码LINK_END购买会员。"
+}
 
 # 使用 Python 构建 JSON 请求体（使用临时文件处理长文本）
+# 参数：$1 = 输入文件，$2 = 输出文件，$3 = 图片ID（可选），$4 = debug模式（可选）
 build_json_payload() {
     local input_file="$1"
     local output_file="$2"
+    local image_id="${3:-}"
+    local debug_mode="${4:-false}"
     
-    python3 - "$input_file" "$output_file" <<'PYTHON_SCRIPT'
+    python3 - "$input_file" "$output_file" "$image_id" "$debug_mode" <<'PYTHON_SCRIPT'
 import json
 import sys
 
@@ -46,6 +393,8 @@ try:
     
     input_file = sys.argv[1]
     output_file = sys.argv[2]
+    image_id = sys.argv[3] if len(sys.argv) > 3 else None
+    debug_mode = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] == 'true' else False
     
     # 从文件读取文本（避免命令行参数长度限制）
     with open(input_file, 'r', encoding='utf-8') as f:
@@ -155,20 +504,50 @@ try:
                     'content': [{'type': 'text', 'text': ''}]
                 })
     
+    # 如果有图片 ID，在最后添加图片节点
+    if image_id and image_id.strip():
+        # 添加一个空段落作为间隔
+        content_nodes.append({
+            'type': 'paragraph',
+            'content': [{'type': 'text', 'text': ''}]
+        })
+        
+        # 添加图片节点
+        content_nodes.append({
+            'type': 'image',
+            'attrs': {
+                'uuid': image_id.strip(),
+                'align': 'center'
+            }
+        })
+    
+    # 根据 debug 模式设置 autoPublish
+    auto_publish = False if debug_mode else True
+    
     payload = {
         'body': {
             'type': 'doc',
             'content': content_nodes
         },
         'settings': {
-            'autoPublish': True,
+            'autoPublish': auto_publish,
             'tags': []
         }
     }
     
+    # Debug 模式：打印图片 ID 和 payload
+    if debug_mode:
+        sys.stderr.write(f"\n[DEBUG] Python - image_id 参数: {image_id}\n")
+        sys.stderr.write(f"[DEBUG] Python - autoPublish 设置为: {auto_publish}\n")
+        if not auto_publish:
+            sys.stderr.write(f"[DEBUG] Python - 笔记将提交但不自动发布（只有作者可见）\n")
+        sys.stderr.write(f"[DEBUG] Python - 内容节点数量: {len(content_nodes)}\n")
+        if image_id:
+            sys.stderr.write(f"[DEBUG] Python - 图片节点已添加（align: center）\n")
+    
     # 将 JSON 写入输出文件
     with open(output_file, 'w', encoding='utf-8') as f:
-        json.dump(payload, f, ensure_ascii=False)
+        json.dump(payload, f, ensure_ascii=False, indent=2 if debug_mode else None)
 except Exception as e:
     import traceback
     sys.stderr.write(f"Error: {e}\n")
@@ -177,93 +556,55 @@ except Exception as e:
 PYTHON_SCRIPT
 }
 
-# 主循环
-while true; do
-    echo -e "${GREEN}你 >${NC} "
-    
-    # 读取多行输入（启用行编辑功能，支持退格删除）
-    user_input=""
-    should_submit=false
-    
-    while IFS= read -e -r line; do
-        # 检查退出命令
-        if [[ "$line" == "quit" ]] || [[ "$line" == "exit" ]]; then
-            echo -e "\n${BLUE}再见!${NC}"
-            exit 0
-        fi
-        
-        # 检查是否输入 ok 提交
-        if [[ "$line" == "ok" ]]; then
-            should_submit=true
-            break
-        fi
-        
-        # 累积输入
-        if [ -z "$user_input" ]; then
-            user_input="$line"
-        else
-            user_input="$user_input"$'\n'"$line"
-        fi
-    done
-    
-    # 如果输入为空且没有标记提交,继续下一轮
-    if [ -z "$user_input" ] && [ "$should_submit" = false ]; then
-        continue
-    fi
-    
-    # 如果标记了提交但内容为空，也跳过
-    if [ -z "$user_input" ] && [ "$should_submit" = true ]; then
-        echo -e "${YELLOW}提示: 内容为空，跳过提交${NC}\n"
-        continue
-    fi
-    
-    # 获取当前日期（中文格式）
-    current_date=$(date '+%Y年%-m月%-d日')
-    week_day=$(date '+%u')
-    case $week_day in
-        1) week_name="周一" ;;
-        2) week_name="周二" ;;
-        3) week_name="周三" ;;
-        4) week_name="周四" ;;
-        5) week_name="周五" ;;
-        6) week_name="周六" ;;
-        7) week_name="周日" ;;
-    esac
-    
-    # 在内容底部添加日期和广告（添加适当的换行，确保格式清晰）
-    # 使用特殊标记来标识链接，稍后在 Python 脚本中处理为 link marks
-    # 格式：--- 前空一行，--- 后空一行；日期与广告之间只换行，不空行
-    user_input="$user_input"$'\n'$'\n'"---"$'\n'$'\n'"📅 ${current_date}${week_name}"$'\n'"💡 欢迎使用LINK_START我的邀请码LINK_END购买会员。"
+# 发送 API 请求
+# 参数：$1 = 内容，$2 = 图片ID（可选）
+# 返回：API 响应（通过 echo 返回）
+send_api_request() {
+    local content="$1"
+    local image_id="${2:-}"
     
     echo -e "\n${BLUE}正在发送请求...${NC}\n"
     
     # 创建临时文件存储输入文本和 JSON（避免长文本导致的问题）
-    temp_input_file=$(mktemp)
-    temp_json_file=$(mktemp)
+    local temp_input_file=$(mktemp)
+    local temp_json_file=$(mktemp)
     
     # 设置临时文件权限（确保可读写）
     chmod 600 "$temp_input_file"
     chmod 600 "$temp_json_file"
     
     # 将用户输入写入临时文件
-    printf '%s' "$user_input" > "$temp_input_file"
+    printf '%s' "$content" > "$temp_input_file"
+    
+    # Debug 模式：打印将要传递的图片 ID（输出到 stderr）
+    if [[ "$DEBUG_MODE" == "true" ]]; then
+        >&2 echo -e "${YELLOW}[DEBUG] 传递给 build_json_payload 的图片 ID: '$image_id'${NC}"
+    fi
     
     # 构建 JSON 请求体（按照 API 文档格式）
-    if ! build_json_payload "$temp_input_file" "$temp_json_file"; then
+    if ! build_json_payload "$temp_input_file" "$temp_json_file" "$image_id" "$DEBUG_MODE"; then
         echo -e "${RED}错误: 无法构建 JSON 请求体，请确保已安装 Python 3${NC}\n"
         rm -f "$temp_input_file" "$temp_json_file"
-        continue
+        return 1
     fi
     
     # 检查 JSON 文件是否生成
     if [ ! -s "$temp_json_file" ]; then
         echo -e "${RED}错误: JSON 请求体为空${NC}\n"
         rm -f "$temp_input_file" "$temp_json_file"
-        continue
+        return 1
+    fi
+    
+    # Debug 模式：打印完整的 JSON 请求体（输出到 stderr）
+    if [[ "$DEBUG_MODE" == "true" ]]; then
+        >&2 echo -e "${YELLOW}[DEBUG] ==================== JSON 请求体 ====================${NC}"
+        >&2 cat "$temp_json_file" | python3 -m json.tool 2>/dev/null || >&2 cat "$temp_json_file"
+        >&2 echo -e "${YELLOW}[DEBUG] ====================================================${NC}"
+        >&2 echo -e "${BLUE}[DEBUG] 正在提交笔记到服务器（autoPublish=false，不自动发布）...${NC}"
     fi
     
     # 发送 API 请求（从文件读取 JSON，避免命令行长度限制）
-    response=$(curl -s -X POST "$API_ENDPOINT" \
+    local response=$(curl -s -X POST "$API_ENDPOINT" \
         -H "Content-Type: application/json" \
         -H "Authorization: Bearer $MOWEN_API_KEY" \
         --data-binary "@$temp_json_file")
@@ -274,32 +615,67 @@ while true; do
     # 检查 curl 是否成功
     if [ $? -ne 0 ]; then
         echo -e "${RED}错误: 无法连接到 API${NC}\n"
-        continue
+        return 1
     fi
     
-    # 解析并显示响应
+    echo "$response"
+    return 0
+}
+
+# 处理 API 响应
+# 参数：$1 = API 响应 JSON
+# 返回：0 = 成功，1 = 失败
+handle_response() {
+    local response="$1"
+    
     echo -e "${GREEN}MOWEN >${NC}"
     
-    # 尝试使用 Python 解析 JSON（不依赖 jq）
-    if command -v python3 >/dev/null 2>&1; then
-        error_msg=$(echo "$response" | python3 -c "
+    # 检查是否有 Python
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "$response"
+        return 1
+    fi
+    
+    # 解析错误信息和原因
+    local error_info=$(echo "$response" | python3 -c "
 import json
 import sys
 try:
     data = json.load(sys.stdin)
+    result = {}
     if 'message' in data:
-        print(data['message'])
-    elif 'reason' in data:
-        print(data['reason'])
+        result['message'] = data['message']
+    if 'reason' in data:
+        result['reason'] = data['reason']
+    if 'code' in data:
+        result['code'] = data['code']
+    if result:
+        print(json.dumps(result))
 except:
     pass
 " 2>/dev/null)
+    
+    if [ -n "$error_info" ]; then
+        # 有错误信息
+        local reason=$(echo "$error_info" | python3 -c "import json, sys; data = json.load(sys.stdin); print(data.get('reason', ''))" 2>/dev/null)
+        local message=$(echo "$error_info" | python3 -c "import json, sys; data = json.load(sys.stdin); print(data.get('message', ''))" 2>/dev/null)
+        local code=$(echo "$error_info" | python3 -c "import json, sys; data = json.load(sys.stdin); print(data.get('code', ''))" 2>/dev/null)
         
-        if [ -n "$error_msg" ]; then
-            echo -e "${RED}错误: $error_msg${NC}"
-            echo "$response" | python3 -m json.tool 2>/dev/null || echo "$response"
+        # 特殊处理 RISKY 错误
+        if [[ "$reason" == "RISKY" ]]; then
+            echo -e "${RED}❌ 检测到敏感信息，笔记无法发布${NC}"
+            echo -e "${YELLOW}💡 建议：您可以使用截图方式发表内容${NC}"
+            echo -e "\n${RED}错误详情: $message${NC}"
         else
-            note_id=$(echo "$response" | python3 -c "
+            echo -e "${RED}错误: $message${NC}"
+        fi
+        
+        echo "$response" | python3 -m json.tool 2>/dev/null || echo "$response"
+        return 1
+    fi
+    
+    # 尝试获取 note ID（成功的响应）
+    local note_id=$(echo "$response" | python3 -c "
 import json
 import sys
 try:
@@ -309,38 +685,99 @@ try:
 except:
     pass
 " 2>/dev/null)
-            
-            if [ -n "$note_id" ]; then
-                echo -e "${GREEN}✅ 笔记创建成功!${NC}"
-                echo "笔记 ID: $note_id"
-                
-                # 拼接公开笔记链接
-                note_url="https://note.mowen.cn/detail/$note_id"
-                echo "笔记链接: $note_url"
-                
-                # 调用 mmview 脚本打开链接并触发小墨 AI 总结
-                echo -e "${BLUE}正在打开链接并触发小墨 AI 总结...${NC}"
-                
-                # 调用 mmview 脚本（在后台运行，不阻塞）
-                if [ -f "$HOME/.mowen_view.sh" ]; then
-                    "$HOME/.mowen_view.sh" "$note_id" &
-                    echo -e "${GREEN}✅ 已启动 mmview 脚本，正在后台处理...${NC}"
-                else
-                    echo -e "${YELLOW}警告: 未找到 mmview 脚本，请运行 ./setup.sh 安装${NC}"
-                    echo -e "${BLUE}手动打开链接: $note_url${NC}"
-                fi
-                
-                # 提交成功后退出脚本
-                exit 0
-            else
-                echo "$response" | python3 -m json.tool 2>/dev/null || echo "$response"
-            fi
-        fi
-    else
-        # 没有 Python，直接显示响应
-        echo "$response"
-    fi
     
-    # 如果有错误，继续循环；如果成功，上面已经 exit 0 了
-    echo -e "\n${BLUE}--------------------------------${NC}\n"
-done
+    if [ -n "$note_id" ]; then
+        echo -e "${GREEN}✅ 笔记创建成功!${NC}"
+        echo "笔记 ID: $note_id"
+        
+        # 拼接公开笔记链接
+        local note_url="https://note.mowen.cn/detail/$note_id"
+        echo "笔记链接: $note_url"
+        
+        # Debug 模式提示
+        if [[ "$DEBUG_MODE" == "true" ]]; then
+            echo -e "${YELLOW}📝 Debug 模式：笔记已创建但未自动发布，只有你可见${NC}"
+            echo -e "${YELLOW}   你可以在线上查看调试结果${NC}"
+        fi
+        
+        # 根据参数决定是否调用 mmview 脚本
+        if [[ "$ENABLE_MMVIEW" == "1" ]]; then
+            # 调用 mmview 脚本打开链接并触发小墨 AI 总结
+            echo -e "${BLUE}正在打开链接并触发小墨 AI 总结...${NC}"
+            
+            # 调用 mmview 脚本（在后台运行，不阻塞）
+            if [ -f "$HOME/.mowen_view.sh" ]; then
+                "$HOME/.mowen_view.sh" "$note_id" &
+                echo -e "${GREEN}✅ 已启动 mmview 脚本，正在后台处理...${NC}"
+            else
+                echo -e "${YELLOW}警告: 未找到 mmview 脚本，请运行 ./setup.sh 安装${NC}"
+                echo -e "${BLUE}手动打开链接: $note_url${NC}"
+            fi
+        else
+            echo -e "${YELLOW}提示: mmview 已禁用，不会自动打开链接${NC}"
+            echo -e "${BLUE}手动打开链接: $note_url${NC}"
+        fi
+        
+        # 提交成功后退出脚本
+        exit 0
+    else
+        # 无法解析响应
+        echo "$response" | python3 -m json.tool 2>/dev/null || echo "$response"
+        return 1
+    fi
+}
+
+# ============================================
+# 主程序
+# ============================================
+
+main() {
+    # 检查 API Key
+    check_api_key
+    
+    # 打印欢迎信息
+    print_welcome
+    
+    # 主循环
+    while true; do
+        # 重置图片 ID
+        IMAGE_ID=""
+        
+        # 读取用户输入
+        local user_input
+        user_input=$(read_user_input)
+        
+        # 如果输入为空，提示并继续下一轮
+        if [ $? -ne 0 ] || [ -z "$user_input" ]; then
+            if [ -n "$user_input" ] || [ $? -eq 0 ]; then
+                echo -e "${YELLOW}提示: 内容为空，跳过提交${NC}\n"
+            fi
+            continue
+        fi
+        
+        # 根据参数决定是否处理剪贴板图片
+        if [[ "$ENABLE_IMAGE_UPLOAD" == "1" ]]; then
+            process_clipboard_image
+        fi
+        
+        # 添加日期和广告
+        local full_content=$(append_date_and_ad "$user_input")
+        
+        # 发送 API 请求（传递图片 ID）
+        local response
+        response=$(send_api_request "$full_content" "$IMAGE_ID")
+        
+        if [ $? -ne 0 ]; then
+            continue
+        fi
+        
+        # 处理响应
+        handle_response "$response"
+        
+        # 如果有错误，继续循环；如果成功，handle_response 会 exit 0
+        echo -e "\n${BLUE}--------------------------------${NC}\n"
+    done
+}
+
+# 启动主程序
+main
