@@ -4,7 +4,7 @@ set -euo pipefail
 # 获取当前年份
 CURRENT_YEAR=$(date +"%Y")
 
-# 项目根目录（从配置或环境读取），默认 $HOME/work/yishulun_blog_mdandcode
+# 项目根目录（从配置或环境读取），默认 $HOME/work/yishulun_mdsrc
 PROJECT_ROOT="${SETALIAS_PROJECT_ROOT:-}"
 # Prefer hidden rc; fallback to legacy config path
 if [ -z "$PROJECT_ROOT" ] && [ -f "$HOME/.setaliasrc" ]; then
@@ -14,7 +14,7 @@ elif [ -z "$PROJECT_ROOT" ] && [ -f "$HOME/.setalias/config" ]; then
   # shellcheck source=/dev/null
   source "$HOME/.setalias/config"
 fi
-PROJECT_ROOT="${SETALIAS_PROJECT_ROOT:-$HOME/work/yishulun_blog_mdandcode}"
+PROJECT_ROOT="${SETALIAS_PROJECT_ROOT:-$HOME/work/yishulun_mdsrc}"
 
 # 目标目录（包含年份子目录）
 TARGET_DIR="$PROJECT_ROOT/source/blog/$CURRENT_YEAR"
