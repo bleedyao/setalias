@@ -370,7 +370,7 @@ append_date_and_ad() {
     esac
     
     # 在内容底部添加日期和广告
-    echo "$content"$'\n'$'\n'"---"$'\n'$'\n'"📅 ${current_date}${week_name}"$'\n'"💡 欢迎使用LINK_START我的邀请码LINK_END购买会员。"
+    echo "$content"$'\n'$'\n'"---"$'\n'$'\n'"📅 ${current_date}${week_name}"$'\n'"💡 此篇撰写于终端之上，欢迎使用LINK_START我的邀请码LINK_END购买会员，体验在终端上编撰的快乐。"
 }
 
 # 使用 Python 构建 JSON 请求体（使用临时文件处理长文本）
