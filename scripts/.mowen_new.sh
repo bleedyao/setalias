@@ -21,6 +21,10 @@ NC='\033[0m' # No Color
 API_BASE_URL="https://open.mowen.cn"
 API_ENDPOINT="${API_BASE_URL}/api/open/api/v1/note/create"
 
+# DeepSeek AI 配置
+DEEPSEEK_API_BASE="https://api.deepseek.com"
+DEEPSEEK_API_ENDPOINT="${DEEPSEEK_API_BASE}/chat/completions"
+
 # mmview 开关（默认启用）
 ENABLE_MMVIEW="${1:-1}"
 
@@ -37,6 +41,39 @@ IMAGE_ID=""  # 全局变量，存储上传后的图片ID
 # ============================================
 # 工具函数
 # ============================================
+
+# 压缩图片
+# 参数：$1 = 输入图片路径，$2 = 输出图片路径，$3 = 质量(1-100)
+# 返回：0 = 成功，1 = 失败
+compress_image() {
+    local input_path="$1"
+    local output_path="$2"
+    local quality="${3:-80}"
+    
+    # 使用 Python + imageio 压缩图片
+    python3 -c "
+import sys
+try:
+    import imageio.v3 as iio
+    
+    # 读取图片
+    image = iio.imread('$input_path')
+    
+    # 压缩保存为 JPEG（quality=80）
+    iio.imwrite('$output_path', image, quality=$quality)
+    
+    sys.exit(0)
+except ImportError:
+    sys.stderr.write('警告: imageio 未安装，将跳过压缩\\n')
+    sys.stderr.write('安装方法: pip3 install imageio\\n')
+    sys.exit(1)
+except Exception as e:
+    sys.stderr.write(f'压缩失败: {e}\\n')
+    sys.exit(1)
+" 2>/dev/null
+    
+    return $?
+}
 
 # 检查剪贴板是否有图片，如果有则保存为临时文件
 # 返回：0 = 有图片并保存成功，1 = 没有图片或保存失败
@@ -89,11 +126,12 @@ get_upload_credentials() {
     local file_name=$(basename "$file_path")
     local file_size=$(stat -f%z "$file_path" 2>/dev/null || stat -c%s "$file_path" 2>/dev/null)
     
-    # 构建请求体（根据 API 文档：fileType: 1=图片, 2=音频, 3=PDF）
+    # 构建请求体（根据 API 文档：fileType: 1=图片, 2=音频, 3=PDF，fileName: 可选）
     local request_body=$(python3 -c "
 import json
 data = {
-    'fileType': 1
+    'fileType': 1,
+    'fileName': '$file_name'
 }
 print(json.dumps(data))
 ")
@@ -183,6 +221,13 @@ upload_image_to_oss() {
         >&2 echo -e "${YELLOW}[DEBUG] ======================================${NC}"
     fi
     
+    # 检测文件类型（根据扩展名）
+    local file_extension="${file_path##*.}"
+    local content_type="image/jpeg"
+    if [[ "$file_extension" == "png" ]]; then
+        content_type="image/png"
+    fi
+    
     # 使用 multipart/form-data POST 请求
     local http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$endpoint" \
         -F "key=$key" \
@@ -197,7 +242,7 @@ upload_image_to_oss() {
         -F "x:file_name=$x_file_name" \
         -F "x:file_id=$x_file_id" \
         -F "x:file_uid=$x_file_uid" \
-        -F "file=@$file_path;type=image/png")
+        -F "file=@$file_path;type=$content_type")
     
     # Debug 模式：打印HTTP状态码（输出到 stderr）
     if [[ "$DEBUG_MODE" == "true" ]]; then
@@ -228,6 +273,30 @@ process_clipboard_image() {
     fi
     
     echo -e "${GREEN}✓ 检测到剪贴板图片，已保存到: $temp_image${NC}"
+    
+    # 获取原始文件大小
+    local original_size=$(stat -f%z "$temp_image" 2>/dev/null || stat -c%s "$temp_image" 2>/dev/null)
+    
+    # 压缩图片
+    echo -e "${BLUE}正在压缩图片（quality=80）...${NC}"
+    local compressed_image="/tmp/mowen_compressed_$(date +%s).jpg"
+    
+    if compress_image "$temp_image" "$compressed_image" 80; then
+        local compressed_size=$(stat -f%z "$compressed_image" 2>/dev/null || stat -c%s "$compressed_image" 2>/dev/null)
+        local reduction=$((100 - compressed_size * 100 / original_size))
+        echo -e "${GREEN}✓ 图片压缩成功${NC}"
+        echo -e "${YELLOW}  原始大小: $original_size 字节${NC}"
+        echo -e "${YELLOW}  压缩后: $compressed_size 字节${NC}"
+        echo -e "${YELLOW}  压缩率: ${reduction}%${NC}"
+        
+        # 删除原始图片，使用压缩后的图片
+        rm -f "$temp_image"
+        temp_image="$compressed_image"
+    else
+        echo -e "${YELLOW}⚠️  图片压缩失败或 imageio 未安装，使用原始图片${NC}"
+        echo -e "${YELLOW}  安装 imageio: pip3 install imageio${NC}"
+    fi
+    
     echo -e "${BLUE}正在获取上传凭证...${NC}"
     
     # 获取上传凭证（表单数据）
@@ -289,6 +358,11 @@ print_welcome() {
         debug_status="已启用（笔记会提交但不自动发布，仅作者可见）"
     fi
     
+    local ai_check_status="已禁用"
+    if [ -n "$DEEPSEEK_API_KEY" ]; then
+        ai_check_status="已启用"
+    fi
+    
     echo -e "${BLUE}================================${NC}"
     echo -e "${BLUE}   MOWEN API 交互式 Shell${NC}"
     echo -e "${BLUE}================================${NC}"
@@ -298,6 +372,7 @@ print_welcome() {
     echo -e "${BLUE}--------------------------------${NC}"
     echo -e "${BLUE}mmview 自动打开: ${mmview_status}${NC}"
     echo -e "${BLUE}剪贴板图片上传: ${image_upload_status}${NC}"
+    echo -e "${BLUE}AI 错别字检查: ${ai_check_status}${NC}"
     echo -e "${BLUE}调试模式: ${debug_status}${NC}"
     echo -e "${BLUE}================================${NC}\n"
 }
@@ -348,6 +423,96 @@ read_user_input() {
     return 0
 }
 
+# 使用 DeepSeek AI 检查并修正错别字
+# 参数：$1 = 原始内容
+# 返回：修正后的内容（如果 API 失败则返回原内容）
+check_and_correct_text() {
+    local content="$1"
+    
+    # 检查是否设置了 DeepSeek API Key
+    if [ -z "$DEEPSEEK_API_KEY" ]; then
+        if [[ "$DEBUG_MODE" == "true" ]]; then
+            >&2 echo -e "${YELLOW}[DEBUG] 未设置 DEEPSEEK_API_KEY，跳过 AI 检查${NC}"
+        fi
+        echo "$content"
+        return 0
+    fi
+    
+    >&2 echo -e "${BLUE}🤖 正在使用 DeepSeek AI 检查错别字...${NC}"
+    
+    # 构建请求体
+    local request_body=$(python3 -c "
+import json
+import sys
+
+content = '''$content'''
+
+system_prompt = '''你是一个专业的文本编辑助手。请检查文章中的错别字、语法错误和语句不通顺之处，进行最小程度的修改，保持原意不变。
+
+要求：
+1. 只修正明显的错别字和语法错误
+2. 对于不通顺的语句进行最小调整
+3. 保持原文的语气和风格
+4. 不要添加、删除或大幅改写内容
+5. 只返回修正后的完整文本，不要有其他说明
+
+如果文本没有错误，原样返回即可。'''
+
+user_prompt = f'请检查并修正以下文本：\n\n{content}'
+
+data = {
+    'model': 'deepseek-chat',
+    'messages': [
+        {'role': 'system', 'content': system_prompt},
+        {'role': 'user', 'content': user_prompt}
+    ],
+    'temperature': 0.3,
+    'max_tokens': 5000,
+    'stream': False
+}
+
+print(json.dumps(data, ensure_ascii=False))
+")
+    
+    # 调用 DeepSeek API
+    local response=$(curl -s -X POST "$DEEPSEEK_API_ENDPOINT" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
+        -d "$request_body" 2>/dev/null)
+    
+    # Debug 模式：打印响应
+    if [[ "$DEBUG_MODE" == "true" ]]; then
+        >&2 echo -e "${YELLOW}[DEBUG] DeepSeek API 响应:${NC}"
+        >&2 echo "$response" | python3 -m json.tool 2>/dev/null || >&2 echo "$response"
+    fi
+    
+    # 解析响应，提取修正后的内容
+    local corrected=$(echo "$response" | python3 -c "
+import json
+import sys
+try:
+    data = json.load(sys.stdin)
+    if 'choices' in data and len(data['choices']) > 0:
+        content = data['choices'][0].get('message', {}).get('content', '')
+        if content:
+            print(content)
+            sys.exit(0)
+except:
+    pass
+sys.exit(1)
+" 2>/dev/null)
+    
+    if [ $? -eq 0 ] && [ -n "$corrected" ]; then
+        >&2 echo -e "${GREEN}✓ AI 检查完成${NC}"
+        echo "$corrected"
+        return 0
+    else
+        >&2 echo -e "${YELLOW}⚠️  AI 检查失败，使用原始内容${NC}"
+        echo "$content"
+        return 0
+    fi
+}
+
 # 在内容底部添加日期和广告
 # 参数：$1 = 用户输入内容
 # 返回：添加了日期和广告的完整内容
@@ -370,7 +535,7 @@ append_date_and_ad() {
     esac
     
     # 在内容底部添加日期和广告
-    echo "$content"$'\n'$'\n'"---"$'\n'$'\n'"📅 ${current_date}${week_name}"$'\n'"💡 此篇撰写于终端之上，欢迎使用LINK_START我的邀请码LINK_END购买会员，体验在终端上编撰的快乐。"
+    echo "$content"$'\n'$'\n'"---"$'\n'$'\n'"📅 ${current_date}${week_name}"$'\n'"💡 此篇系用终端脚本撰写，欢迎使用LINK_START我的邀请码LINK_END购买会员。"
 }
 
 # 使用 Python 构建 JSON 请求体（使用临时文件处理长文本）
@@ -517,7 +682,7 @@ try:
             'type': 'image',
             'attrs': {
                 'uuid': image_id.strip(),
-                'align': 'center'
+                'align': 'left'
             }
         })
     
@@ -543,7 +708,7 @@ try:
             sys.stderr.write(f"[DEBUG] Python - 笔记将提交但不自动发布（只有作者可见）\n")
         sys.stderr.write(f"[DEBUG] Python - 内容节点数量: {len(content_nodes)}\n")
         if image_id:
-            sys.stderr.write(f"[DEBUG] Python - 图片节点已添加（align: center）\n")
+            sys.stderr.write(f"[DEBUG] Python - 图片节点已添加（align: left）\n")
     
     # 将 JSON 写入输出文件
     with open(output_file, 'w', encoding='utf-8') as f:
@@ -768,8 +933,12 @@ main() {
             process_clipboard_image
         fi
         
+        # 使用 AI 检查并修正错别字（如果设置了 DEEPSEEK_API_KEY）
+        local corrected_input
+        corrected_input=$(check_and_correct_text "$user_input")
+        
         # 添加日期和广告
-        local full_content=$(append_date_and_ad "$user_input")
+        local full_content=$(append_date_and_ad "$corrected_input")
         
         # 发送 API 请求（传递图片 ID）
         local response

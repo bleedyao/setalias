@@ -86,18 +86,65 @@ fi
 # 显示图片信息
 file_size=$(stat -f%z "$temp_image" 2>/dev/null || stat -c%s "$temp_image" 2>/dev/null)
 echo -e "${YELLOW}图片路径: $temp_image${NC}"
-echo -e "${YELLOW}图片大小: $file_size 字节${NC}\n"
+echo -e "${YELLOW}原始大小: $file_size 字节${NC}\n"
 
-# 步骤2: 构建上传凭证请求
-echo -e "${BLUE}步骤2: 获取上传凭证...${NC}"
-file_name="test_clipboard_$(date +%s).png"
+# 步骤2: 压缩图片
+echo -e "${BLUE}步骤2: 压缩图片（quality=80）...${NC}"
+compressed_image="/tmp/mowen_test_compressed_$(date +%s).jpg"
+
+python3 -c "
+import sys
+try:
+    import imageio.v3 as iio
+    image = iio.imread('$temp_image')
+    iio.imwrite('$compressed_image', image, quality=80)
+    sys.exit(0)
+except ImportError:
+    sys.stderr.write('警告: imageio 未安装，将使用原始图片\n')
+    sys.stderr.write('安装方法: pip3 install imageio\n')
+    sys.exit(1)
+except Exception as e:
+    sys.stderr.write(f'压缩失败: {e}\n')
+    sys.exit(1)
+" 2>/dev/null
+
+if [ $? -eq 0 ] && [ -f "$compressed_image" ]; then
+    compressed_size=$(stat -f%z "$compressed_image" 2>/dev/null || stat -c%s "$compressed_image" 2>/dev/null)
+    reduction=$((100 - compressed_size * 100 / file_size))
+    echo -e "${GREEN}✓ 图片压缩成功${NC}"
+    echo -e "${YELLOW}  原始: $file_size 字节${NC}"
+    echo -e "${YELLOW}  压缩后: $compressed_size 字节${NC}"
+    echo -e "${YELLOW}  压缩率: ${reduction}%${NC}\n"
+    
+    # 删除原始图片，使用压缩后的
+    rm -f "$temp_image"
+    temp_image="$compressed_image"
+    file_size="$compressed_size"
+else
+    echo -e "${YELLOW}⚠️  压缩失败或 imageio 未安装，使用原始图片${NC}"
+    echo -e "${YELLOW}  安装: pip3 install imageio${NC}\n"
+fi
+
+# 步骤3: 构建上传凭证请求
+echo -e "${BLUE}步骤3: 获取上传凭证...${NC}"
+
+# 生成文件名（使用压缩后的扩展名）
+if [[ -f "$compressed_image" ]]; then
+    file_name="clipboard_$(date +%s).jpg"
+else
+    file_name="clipboard_$(date +%s).png"
+fi
+
+echo -e "${YELLOW}文件名: $file_name${NC}"
 
 # 根据 API 文档构建请求体
 # fileType: 1 = 图片, 2 = 音频, 3 = PDF
+# fileName: 可选，文件名
 request_body=$(python3 -c "
 import json
 data = {
-    'fileType': 1
+    'fileType': 1,
+    'fileName': '$file_name'
 }
 print(json.dumps(data, indent=2))
 ")
@@ -106,8 +153,8 @@ echo -e "${YELLOW}请求体:${NC}"
 echo "$request_body"
 echo ""
 
-# 步骤3: 发送请求获取上传凭证
-echo -e "${BLUE}步骤3: 调用 API 获取上传凭证...${NC}"
+# 步骤4: 发送请求获取上传凭证
+echo -e "${BLUE}步骤4: 调用 API 获取上传凭证...${NC}"
 echo -e "${YELLOW}API 端点: $UPLOAD_AUTH_ENDPOINT${NC}"
 
 response=$(curl -s -w "\n%{http_code}" -X POST "$UPLOAD_AUTH_ENDPOINT" \
@@ -130,8 +177,8 @@ if [[ "$http_code" != "200" ]]; then
     exit 1
 fi
 
-# 步骤4: 解析响应（解析 form 表单字段）
-echo -e "${BLUE}步骤4: 解析上传表单参数...${NC}"
+# 步骤5: 解析响应（解析 form 表单字段）
+echo -e "${BLUE}步骤5: 解析上传表单参数...${NC}"
 
 # 使用 Python 解析所有表单字段
 form_data=$(echo "$response_body" | python3 -c "
@@ -172,9 +219,17 @@ echo -e "${GREEN}✓ Endpoint: $endpoint${NC}"
 echo -e "${GREEN}✓ Key: $key${NC}"
 echo -e "${GREEN}✓ File ID: $x_file_id${NC}\n"
 
-# 步骤5: 上传图片到 OSS（使用 multipart/form-data）
-echo -e "${BLUE}步骤5: 上传图片到 OSS...${NC}"
+# 步骤6: 上传图片到 OSS（使用 multipart/form-data）
+echo -e "${BLUE}步骤6: 上传图片到 OSS...${NC}"
 echo -e "${YELLOW}正在上传 $file_size 字节到 $endpoint${NC}"
+
+# 检测文件类型
+file_extension="${temp_image##*.}"
+content_type="image/jpeg"
+if [[ "$file_extension" == "png" ]]; then
+    content_type="image/png"
+fi
+echo -e "${YELLOW}Content-Type: $content_type${NC}"
 
 # 使用 multipart/form-data POST 请求
 upload_response=$(curl -s -w "\n%{http_code}" -X POST "$endpoint" \
@@ -190,7 +245,7 @@ upload_response=$(curl -s -w "\n%{http_code}" -X POST "$endpoint" \
     -F "x:file_name=$x_file_name" \
     -F "x:file_id=$x_file_id" \
     -F "x:file_uid=$x_file_uid" \
-    -F "file=@$temp_image;type=image/png")
+    -F "file=@$temp_image;type=$content_type")
 
 upload_http_code=$(echo "$upload_response" | tail -n1)
 upload_response_body=$(echo "$upload_response" | sed '$d')
@@ -210,8 +265,8 @@ else
     exit 1
 fi
 
-# 步骤6: 验证上传
-echo -e "${BLUE}步骤6: 测试总结${NC}"
+# 步骤7: 验证上传
+echo -e "${BLUE}步骤7: 测试总结${NC}"
 echo -e "${GREEN}================================${NC}"
 echo -e "${GREEN}✓ 所有步骤完成！${NC}"
 echo -e "${GREEN}✓ 图片 ID: $x_file_id${NC}"

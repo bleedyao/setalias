@@ -44,7 +44,7 @@ tell application "Safari"
     -- 只启动 Safari，不激活窗口
     if not (it is running) then
         launch
-        delay 1.5
+        delay 2
     end if
     
     -- 创建新标签页或使用现有窗口（不激活）
