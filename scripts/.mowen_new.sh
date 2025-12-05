@@ -1,10 +1,12 @@
 #!/bin/bash
 
 # MOWEN API 交互式 Shell
-# 使用方法: ./mowen_new.sh [enable_mmview] [enable_image_upload] [debug]
-#   enable_mmview: 1 = 调用 mmview（默认），0 = 不调用 mmview
-#   enable_image_upload: 1 = 上传剪贴板图片，0 = 不上传（默认）
-#   debug: true = 调试模式（打印详细信息，不自动发布），false = 正常模式（默认）
+# 使用方法: ./mowen_new.sh [enable_mmview] [enable_image_upload] [enable_ai_check] [debug_mode] [content]
+#   参数1 - enable_mmview: 1 = 调用 mmview（默认），0 = 不调用 mmview
+#   参数2 - enable_image_upload: 1 = 上传剪贴板图片（默认），0 = 不上传
+#   参数3 - enable_ai_check: 1 = AI 错别字检查（默认），0 = 不检查
+#   参数4 - debug_mode: 1 = 调试模式（打印详细信息，不自动发布），0 = 正常模式（默认）
+#   参数5 - content: 可选，如果提供则直接使用该内容发表笔记，跳过交互式输入
 
 # ============================================
 # 全局变量和配置
@@ -28,11 +30,18 @@ DEEPSEEK_API_ENDPOINT="${DEEPSEEK_API_BASE}/chat/completions"
 # mmview 开关（默认启用）
 ENABLE_MMVIEW="${1:-1}"
 
-# 图片上传开关（默认禁用）
-ENABLE_IMAGE_UPLOAD="${2:-0}"
+# 图片上传开关（默认启用）
+ENABLE_IMAGE_UPLOAD="${2:-1}"
 
-# 调试模式开关（默认禁用）
-DEBUG_MODE="${3:-false}"
+# AI 错别字检查开关（默认启用）
+ENABLE_AI_CHECK="${3:-1}"
+
+# 调试模式开关（默认禁用，1为启用）
+DEBUG_MODE="${4:-0}"
+
+# 直接提供的文本内容（可选，如果提供则跳过交互式输入）
+# 使用 "${@:5}" 获取第5个参数及之后的所有参数，支持包含空格的内容
+DIRECT_CONTENT="${*:5}"
 
 # 上传图片相关的 API
 UPLOAD_AUTH_ENDPOINT="${API_BASE_URL}/api/open/api/v1/upload/prepare"
@@ -143,7 +152,7 @@ print(json.dumps(data))
         -d "$request_body")
     
     # Debug 模式：打印请求体和响应（输出到 stderr）
-    if [[ "$DEBUG_MODE" == "true" ]]; then
+    if [[ "$DEBUG_MODE" == "1" ]]; then
         >&2 echo -e "${YELLOW}[DEBUG] 上传凭证请求体:${NC}"
         >&2 echo "$request_body" | python3 -m json.tool 2>/dev/null || >&2 echo "$request_body"
         >&2 echo -e "${YELLOW}[DEBUG] 上传凭证响应:${NC}"
@@ -320,7 +329,7 @@ process_clipboard_image() {
         IMAGE_ID="$uploaded_file_id"
         
         # Debug 模式：打印图片 ID（输出到 stderr）
-        if [[ "$DEBUG_MODE" == "true" ]]; then
+        if [[ "$DEBUG_MODE" == "1" ]]; then
             >&2 echo -e "${YELLOW}[DEBUG] 设置全局变量 IMAGE_ID = $IMAGE_ID${NC}"
         fi
         
@@ -354,12 +363,12 @@ print_welcome() {
     fi
     
     local debug_status="已禁用"
-    if [[ "$DEBUG_MODE" == "true" ]]; then
+    if [[ "$DEBUG_MODE" == "1" ]]; then
         debug_status="已启用（笔记会提交但不自动发布，仅作者可见）"
     fi
     
     local ai_check_status="已禁用"
-    if [ -n "$DEEPSEEK_API_KEY" ]; then
+    if [[ "$ENABLE_AI_CHECK" == "1" ]] && [ -n "$DEEPSEEK_API_KEY" ]; then
         ai_check_status="已启用"
     fi
     
@@ -429,9 +438,18 @@ read_user_input() {
 check_and_correct_text() {
     local content="$1"
     
+    # 检查是否启用了 AI 检查
+    if [[ "$ENABLE_AI_CHECK" != "1" ]]; then
+        if [[ "$DEBUG_MODE" == "1" ]]; then
+            >&2 echo -e "${YELLOW}[DEBUG] AI 检查已禁用，跳过 AI 检查${NC}"
+        fi
+        echo "$content"
+        return 0
+    fi
+    
     # 检查是否设置了 DeepSeek API Key
     if [ -z "$DEEPSEEK_API_KEY" ]; then
-        if [[ "$DEBUG_MODE" == "true" ]]; then
+        if [[ "$DEBUG_MODE" == "1" ]]; then
             >&2 echo -e "${YELLOW}[DEBUG] 未设置 DEEPSEEK_API_KEY，跳过 AI 检查${NC}"
         fi
         echo "$content"
@@ -481,7 +499,7 @@ print(json.dumps(data, ensure_ascii=False))
         -d "$request_body" 2>/dev/null)
     
     # Debug 模式：打印响应
-    if [[ "$DEBUG_MODE" == "true" ]]; then
+    if [[ "$DEBUG_MODE" == "1" ]]; then
         >&2 echo -e "${YELLOW}[DEBUG] DeepSeek API 响应:${NC}"
         >&2 echo "$response" | python3 -m json.tool 2>/dev/null || >&2 echo "$response"
     fi
@@ -559,7 +577,7 @@ try:
     input_file = sys.argv[1]
     output_file = sys.argv[2]
     image_id = sys.argv[3] if len(sys.argv) > 3 else None
-    debug_mode = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] == 'true' else False
+    debug_mode = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] == '1' else False
     
     # 从文件读取文本（避免命令行参数长度限制）
     with open(input_file, 'r', encoding='utf-8') as f:
@@ -570,6 +588,34 @@ try:
     # 移除最后一个空行（如果有）
     if lines and lines[-1] == '':
         lines = lines[:-1]
+    
+    # 检测代码块：识别被 ``` 包围的内容
+    # 标记每一行是否在代码块内
+    in_code_block = False
+    code_block_lines = set()
+    code_block_start_idx = None
+    
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        # 检测代码块开始标记（三个反引号）
+        if stripped == '```':
+            if not in_code_block:
+                # 代码块开始
+                in_code_block = True
+                code_block_start_idx = idx
+            else:
+                # 代码块结束
+                in_code_block = False
+                # 标记从开始到结束（包括边界）的所有行为代码块
+                if code_block_start_idx is not None:
+                    for i in range(code_block_start_idx, idx + 1):
+                        code_block_lines.add(i)
+                    code_block_start_idx = None
+    
+    # 如果最后还在代码块内（没有结束标记），也标记为代码块
+    if in_code_block and code_block_start_idx is not None:
+        for i in range(code_block_start_idx, len(lines)):
+            code_block_lines.add(i)
     
     # 每一行都成为一个独立的段落（简化输入，每次回车就是新段落）
     paragraphs = []
@@ -590,6 +636,22 @@ try:
     for idx, para_lines in enumerate(paragraphs):
         # 现在每行都是独立段落，para_lines 只包含一行
         line = para_lines[0] if para_lines else ''
+        stripped = line.strip()
+        
+        # 如果这一行只是代码块分隔符（```），添加一个空段落作为间距，但不添加 ``` 本身
+        if stripped == '```':
+            content_nodes.append({
+                'type': 'paragraph',
+                'content': [{'type': 'text', 'text': ''}]
+            })
+            continue
+        
+        # 检查当前行是否在代码块内
+        is_in_code_block = idx in code_block_lines
+        # 检查前一行是否在代码块内
+        prev_in_code_block = (idx - 1) in code_block_lines if idx > 0 else False
+        # 检查下一行是否在代码块内
+        next_in_code_block = (idx + 1) in code_block_lines if idx + 1 < total_paras else False
         
         # 检查是否包含链接标记
         if 'LINK_START' in line and 'LINK_END' in line:
@@ -652,6 +714,7 @@ try:
         })
         
         # 如果不是最后一个段落，且当前段落不是空段落，在段落后添加一个空段落（用于间距）
+        # 但是代码块内的行不添加空段落，代码块前后也不添加空段落
         if idx < total_paras - 1 and not is_empty:
             # 检查下一个段落是否为空
             next_line = paragraphs[idx + 1][0] if idx + 1 < total_paras and paragraphs[idx + 1] else ''
@@ -662,8 +725,16 @@ try:
             is_date_line = '📅' in line
             is_adv_line = '💡' in (next_line if next_line else '')
             
-            # 只有当下一个段落不是空段落，且不是日期和广告相邻的情况时，才添加空段落
-            if not next_is_empty and not (is_date_line and is_adv_line):
+            # 代码块相关检查：
+            # 1. 当前行在代码块内，不添加空段落
+            # 2. 下一行在代码块内，不添加空段落（代码块前不隔行）
+            # 由于已经跳过了 ``` 行，代码块后的处理由 is_in_code_block 和 next_in_code_block 控制
+            
+            # 只有当下一个段落不是空段落，且不是日期和广告相邻的情况，且不在代码块内/前后时，才添加空段落
+            if (not next_is_empty and 
+                not (is_date_line and is_adv_line) and
+                not is_in_code_block and
+                not next_in_code_block):
                 content_nodes.append({
                     'type': 'paragraph',
                     'content': [{'type': 'text', 'text': ''}]
@@ -743,7 +814,7 @@ send_api_request() {
     printf '%s' "$content" > "$temp_input_file"
     
     # Debug 模式：打印将要传递的图片 ID（输出到 stderr）
-    if [[ "$DEBUG_MODE" == "true" ]]; then
+    if [[ "$DEBUG_MODE" == "1" ]]; then
         >&2 echo -e "${YELLOW}[DEBUG] 传递给 build_json_payload 的图片 ID: '$image_id'${NC}"
     fi
     
@@ -762,7 +833,7 @@ send_api_request() {
     fi
     
     # Debug 模式：打印完整的 JSON 请求体（输出到 stderr）
-    if [[ "$DEBUG_MODE" == "true" ]]; then
+    if [[ "$DEBUG_MODE" == "1" ]]; then
         >&2 echo -e "${YELLOW}[DEBUG] ==================== JSON 请求体 ====================${NC}"
         >&2 cat "$temp_json_file" | python3 -m json.tool 2>/dev/null || >&2 cat "$temp_json_file"
         >&2 echo -e "${YELLOW}[DEBUG] ====================================================${NC}"
@@ -862,7 +933,7 @@ except:
         echo "笔记链接: $note_url"
         
         # Debug 模式提示
-        if [[ "$DEBUG_MODE" == "true" ]]; then
+        if [[ "$DEBUG_MODE" == "1" ]]; then
             echo -e "${YELLOW}📝 Debug 模式：笔记已创建但未自动发布，只有你可见${NC}"
             echo -e "${YELLOW}   你可以在线上查看调试结果${NC}"
         fi
@@ -908,6 +979,37 @@ main() {
     # 检查 API Key
     check_api_key
     
+    # 如果提供了直接内容，直接处理并退出
+    if [ -n "$DIRECT_CONTENT" ]; then
+        # 重置图片 ID
+        IMAGE_ID=""
+        
+        # 根据参数决定是否处理剪贴板图片
+        if [[ "$ENABLE_IMAGE_UPLOAD" == "1" ]]; then
+            process_clipboard_image
+        fi
+        
+        # 使用 AI 检查并修正错别字（如果启用了 AI 检查且设置了 DEEPSEEK_API_KEY）
+        local corrected_input
+        corrected_input=$(check_and_correct_text "$DIRECT_CONTENT")
+        
+        # 添加日期和广告
+        local full_content=$(append_date_and_ad "$corrected_input")
+        
+        # 发送 API 请求（传递图片 ID）
+        local response
+        response=$(send_api_request "$full_content" "$IMAGE_ID")
+        
+        if [ $? -eq 0 ]; then
+            # 处理响应
+            handle_response "$response"
+        fi
+        
+        # 直接退出（无论成功或失败）
+        exit $?
+    fi
+    
+    # 如果没有提供直接内容，进入交互式模式
     # 打印欢迎信息
     print_welcome
     
@@ -933,7 +1035,7 @@ main() {
             process_clipboard_image
         fi
         
-        # 使用 AI 检查并修正错别字（如果设置了 DEEPSEEK_API_KEY）
+        # 使用 AI 检查并修正错别字（如果启用了 AI 检查且设置了 DEEPSEEK_API_KEY）
         local corrected_input
         corrected_input=$(check_and_correct_text "$user_input")
         
