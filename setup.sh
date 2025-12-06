@@ -132,6 +132,13 @@ maybe_reload_profile() {
   # Note: this affects only the current shell process; if setup.sh is executed
   # as a standalone script, your parent shell won't inherit these changes.
   # For immediate effect in the current shell, run: source ./setup.sh
+  
+  # Skip reloading if we're in bash trying to source a zsh profile
+  # (oh-my-zsh and other zsh configs won't work in bash)
+  if [[ "$profile_file" == *"zsh"* ]] && [[ -z "${ZSH_VERSION:-}" ]]; then
+    return 0
+  fi
+  
   if [[ -f "$profile_file" ]]; then
     # shellcheck disable=SC1090
     . "$profile_file" || true
